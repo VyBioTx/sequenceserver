@@ -43,7 +43,9 @@ export default class CloudShareModal extends React.Component {
     };
 
     try {
-      const response = await fetch('/cloud_share', {
+      // Relative URL so that the call stays under the instance's root path
+      // (SequenceServer may be served below a subpath).
+      const response = await fetch('cloud_share', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json'
@@ -73,7 +75,8 @@ export default class CloudShareModal extends React.Component {
   }
 
   getJobIdFromPath = () => {
-    const regex = /\/([^/]+)(?:\/|#|\?|$)/;
+    // Last path segment; robust when served under a subpath.
+    const regex = /\/([^/]+)\/?$/;
     const match = window.location.pathname.match(regex);
     return match ? match[1] : match;
   }

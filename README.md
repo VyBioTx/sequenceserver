@@ -79,6 +79,39 @@ docker run --rm -it -p 4567:4567 sequenceserver
 
 Otherwise, a database will need to be copied to the `db` volume.
 
+### Serve under a subpath
+
+The web interface is served under `/sequenceserver` by default, so an instance
+listening on port 4567 is at `http://localhost:4567/sequenceserver/`. This is
+what lets SequenceServer sit behind a reverse proxy that already owns `/` and
+other paths.
+
+* Set `SEQUENCESERVER_ROOT_PATH` to use a different prefix; `''` (or `/`)
+  serves at the domain root, which is the old behaviour.
+* `/` redirects (302) to the configured prefix. Anything else outside the
+  prefix returns 404.
+* Static assets, in-page links, the redirect after submitting a job, result
+  polling, sequence downloads and cloud-share calls all include the prefix, so
+  every page works under the subpath, not only the landing page.
+
+### Run with Docker Compose
+
+`compose.yaml` runs the locally built image, mounts `./db` as the BLAST
+database directory and exposes port 4567:
+
+    # Build the image (once, and again after code changes)
+    docker build -t sequenceserver:local .
+
+    # Optional: instance config (num_jobs, BLAST presets, ...)
+    cp config/sequenceserver.conf.example config/sequenceserver.conf
+
+    # Start and check
+    docker compose up -d
+    curl -fsS http://127.0.0.1:4567/sequenceserver/ -o /dev/null && echo ok
+
+The compose healthcheck probes `/sequenceserver/`. See the comments at the top
+of `compose.yaml` for database preparation and how to change the subpath.
+
 ### Making changes to the code
 
 During development, you should use `-D` option to run SequenceServer in development mode. In this mode, SequenceServer will log verbosely.
@@ -86,18 +119,17 @@ During development, you should use `-D` option to run SequenceServer in developm
     # Run SequenceServer in development mode
     bundle exec bin/sequenceserver -D
 
-If you want to modify and build frontend code, you will additionally need [Node and npm](https://nodejs.org/). You can then run a watch server that will automatically build any changes you make the frontend code:
+If you want to modify and build frontend code, use the pixi tasks in
+`pixi.toml` - pixi provides Node.js, so nothing needs to be installed globally:
 
-    # Install frontend dependencies
-    npm install
+    # Install frontend dependencies and build the minified JS and CSS bundles
+    pixi run build-js
 
-    # Run watch server to automatically build changes to the frontend code
-    npm run-script watch
+    # Rebuild on change while editing
+    pixi run watch-js
 
-Alternatively, you can manually build the frontend code after you have made your changes:
-
-    # Build minified JS and CSS bundles
-    npm run-script build
+    # Frontend unit tests
+    pixi run test-js
 
 If you are using docker, you can build the frontend code and include it in the image by specifying '--target=minify' to the docker build command:
 

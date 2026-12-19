@@ -1,0 +1,65 @@
+# 复制成 config/sequenceserver.conf 后由 compose.yaml 以只读方式挂载使用。
+# 优先级：命令行 > 本文件 > lib/sequenceserver/config.rb 里的 defaults。
+#
+# ⚠ 格式坑：配置文件只有顶层键会被转成 symbol，options 下面必须写
+#   `:blastn:` / `:default:` 这种 symbol 形式；写成字符串 `blastn:` 会和默认值
+#   「并存而不合并」，你配的 preset 与 description 会被静默忽略。
+
+# 数据库目录（compose 的 -d /db 会覆盖成同一个值，这里保持一致）
+database_dir: /db
+
+# 每个 BLAST 任务用几个线程。CLI -n 覆盖；96 核宿主上默认给 16，别一把梭。
+num_threads: 16
+
+# 同时跑几个任务。内存有限就调小：一条 blastn 打 3GB 基因组的常驻内存约 2-3GB。
+num_jobs: 2
+
+# 任务结果保留秒数（默认 12h）。
+job_lifetime: 43200
+
+# 关掉「把结果分享到 share.sequenceserver.com」的云端功能：内部数据不外发。
+cloud_share_url: disabled
+
+# 结果页超过该体积（默认 250MB）时给用户一个警告。
+large_result_warning_threshold: 268435456
+
+# 数据库选择控件：classic（平铺列表）或 tree（按库名前缀分组）。
+databases_widget: classic
+
+# true = 跳过建库兼容性检查。除非有特殊原因保持 false。
+optimistic: false
+
+# BLAST 参数：每个算法下可以挂多个 preset，UI 里会显示成下拉选项。
+# attributes 原样拼到 blastn/blastp/... 命令行后面。
+options:
+  :blastn:
+    :default:
+      :description: default (BLASTN, e-value 1e-5)
+      :attributes:
+        - -task blastn
+        - -evalue 1e-5
+    :megablast:
+      :description: long seq (megablast, fast)
+      :attributes:
+        - -task megablast
+        - -evalue 1e-5
+  :blastp:
+    :default:
+      :description: default (BLASTP)
+      :attributes:
+        - -evalue 1e-5
+  :blastx:
+    :default:
+      :description: default (BLASTX)
+      :attributes:
+        - -evalue 1e-5
+  :tblastn:
+    :default:
+      :description: default (TBLASTN)
+      :attributes:
+        - -evalue 1e-5
+  :tblastx:
+    :default:
+      :description: default (TBLASTX)
+      :attributes:
+        - -evalue 1e-5

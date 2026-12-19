@@ -31,11 +31,10 @@ module SequenceServer
       # We don't want Sinatra do setup any loggers for us. We will use our own.
       set :logging, nil
 
-      # Override in config.ru if the instance is served under a subpath
-      # e.g. for example.org/our-sequenceserver set to '/our-sequenceserver'
+      # Override if the instance is served under a subpath.
+      # By default the prefix is taken from SCRIPT_NAME, which SequenceServer
+      # sets according to SEQUENCESERVER_ROOT_PATH (see SequenceServer#app).
       set :root_path_prefix, ''
-
-      set :asset_prefix, ''
 
       set :layout, :'layout'
     end
@@ -84,6 +83,14 @@ module SequenceServer
     # Set JSON content type for JSON endpoints.
     before '*.json' do
       content_type 'application/json'
+    end
+
+    # '/sequenceserver' and '/sequenceserver/' address the same page, but a
+    # browser resolves relative links differently for the two. Redirect to the
+    # trailing slash form so assets and in-page links always stay under the
+    # prefix.
+    before do
+      redirect to('/') if missing_trailing_slash?
     end
 
     # Returns base HTML. Rest happens client-side: rendering the search form.
@@ -346,33 +353,49 @@ module SequenceServer
       {
         user_warning: 'LARGE_RESULT',
         download_links: [
-          { name: 'Standard Tabular Report', url: "download/#{jid}.std_tsv" },
-          { name: 'Full Tabular Report', url: "/download/#{jid}.full_tsv" },
-          { name: 'Results in XML', url: "/download/#{jid}.xml" },
-          { name: 'Pairwise', url: "/download/#{jid}.pairwise" },
+          { name: 'Standard Tabular Report', url: url_for_path("/download/#{jid}.std_tsv") },
+          { name: 'Full Tabular Report', url: url_for_path("/download/#{jid}.full_tsv") },
+          { name: 'Results in XML', url: url_for_path("/download/#{jid}.xml") },
+          { name: 'Pairwise', url: url_for_path("/download/#{jid}.pairwise") },
         ]
       }
     end
 
     helpers do
+      # Prefix under which the app is mounted, without a trailing slash.
       def root_path_prefix
-        settings.root_path_prefix.to_s
+        prefix = settings.root_path_prefix.to_s
+        prefix = request.script_name.to_s if prefix.empty?
+        prefix.chomp('/')
+      end
+
+      # Absolute path for something served by this app, e.g.
+      # url_for_path('/css/app.min.css') => '/sequenceserver/css/app.min.css'.
+      def url_for_path(path)
+        File.join(root_path_prefix, path)
       end
 
       def css_asset_path
-        File.join(settings.asset_prefix, 'css', 'app.min.css') + '?v=' + SequenceServer::VERSION
+        url_for_path('/css/app.min.css') + '?v=' + SequenceServer::VERSION
       end
 
       def asset_path(file)
-        File.join(settings.asset_prefix, file)
-      end
-
-      def asset_prefix
-        settings.asset_prefix
+        url_for_path(file)
       end
     end
 
     private
+
+    # True when the request addressed the bare mount point ('/sequenceserver')
+    # rather than its trailing slash form.
+    def missing_trailing_slash?
+      prefix = request.script_name.to_s
+      return false if prefix.empty?
+
+      # Rack::URLMap leaves PATH_INFO empty for the bare mount point
+      # ('/sequenceserver') and '/' for '/sequenceserver/'.
+      request.path_info.to_s.empty?
+    end
 
     def fetch_job(job_id)
       Job.fetch(job_id)

@@ -54,6 +54,11 @@ pkg
 .gems/*
 
 node_modules
+.pixi/
+
+# Local deployment (compose.yaml): BLAST databases and instance config
+/db/
+/config/sequenceserver.conf
 
 spec/dotdir/*
 spec/downloads/*

@@ -1,0 +1,15 @@
+[workspace]
+name = "sequenceserver"
+channels = ["conda-forge"]
+platforms = ["linux-64"]
+
+# Frontend toolchain only. Ruby dependencies stay in Gemfile/Gemfile.lock and
+# are installed with bundler (see Dockerfile and README).
+[dependencies]
+nodejs = "20.*"
+
+[tasks]
+install-js = "npm ci --no-audit --no-fund"
+build-js = { cmd = "npm run build", depends-on = ["install-js"] }
+watch-js = { cmd = "npm run watch", depends-on = ["install-js"] }
+test-js = { cmd = "npm test", depends-on = ["install-js"] }
