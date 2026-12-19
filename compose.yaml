@@ -1,0 +1,59 @@
+# 本地部署编排：直接用本地已有镜像（不 build），只挂 BLAST 库目录。
+#
+# 前提：
+#   1) 本地已有镜像 sequenceserver:local。首次或代码有改动后重建：
+#        docker build -t sequenceserver:local .
+#   2) ./db 里至少有一个 FASTA 或已建好的 BLAST 库，否则 web 启动会直接退出。
+#      首次建库：
+#        docker compose run --rm web sequenceserver -d /db -m
+#   3) （可选）需要 num_jobs > 1、自定义 BLAST 参数时：
+#        cp config/sequenceserver.conf.example config/sequenceserver.conf
+#      不提供该文件也能启动，只是退回内置默认值。
+#
+# 界面地址：http://<host>:4567/sequenceserver/
+#   应用默认就挂在 /sequenceserver 下；访问 / 会 302 跳到 /sequenceserver/。
+#   想改子路径：设置环境变量 SEQUENCESERVER_ROOT_PATH=/your/prefix（'' 表示根路径）。
+
+name: sequenceserver
+
+services:
+  web:
+    image: sequenceserver:local          # 不 build，直接用已有镜像
+    container_name: sequenceserver
+    restart: unless-stopped
+    # 不写 user: → 用镜像默认 root；HOME=/root 自带 .sequenceserver/asked_to_join，
+    # 因此不需要再挂 state（挂载 1001:HOME 的组合才有 DOTDIR 写权限问题）
+    ports:
+      # 绑所有网卡：按用户要求开放给局域网其他设备访问（宿主机 192.168.16.36:4567）。
+      # ⚠️ SequenceServer 自身没有任何认证，同网段任何人都能提交 BLAST 任务；
+      #    只应在受信任的网段使用。要收回只改这一行为 "127.0.0.1:4567:4567" 再 up -d。
+      - "0.0.0.0:4567:4567"
+    # 镜像烘死的配置里 num_threads=1 / num_jobs=1，-n 用命令行覆盖线程数
+    # （num_jobs 没有 CLI 选项，要 >1 只能挂 config/sequenceserver.conf）。
+    # -d /db 显式给出库目录，这样 config 文件缺失时也能正常启动。
+    command: ["sequenceserver", "-c", "/etc/sequenceserver/sequenceserver.conf", "-d", "/db", "-n", "16"]
+    environment:
+      TZ: Asia/Shanghai
+      RACK_ENV: production
+      # 界面子路径（应用默认值也是 /sequenceserver，这里写出来方便修改）
+      SEQUENCESERVER_ROOT_PATH: /sequenceserver
+    volumes:
+      # BLAST 库目录（几十 GB 起，落在 /mnt/sda，剩 4.8T）
+      - ./db:/db
+      # 整个目录挂进去（只读）：没有 sequenceserver.conf 时应用回退到默认配置
+      - ./config:/etc/sequenceserver:ro
+    tmpfs:
+      # 上传的查询序列、Dir.mktmpdir 的临时文件都落在 /tmp
+      - /tmp:rw,size=8g
+    healthcheck:
+      # 路径必须带子路径前缀，否则会拿到 302 而不是页面
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:4567/sequenceserver/ -o /dev/null || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 60s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"

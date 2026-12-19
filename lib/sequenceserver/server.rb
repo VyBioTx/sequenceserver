@@ -22,7 +22,10 @@ module SequenceServer
     def start
       setup_signal_handlers
       @server = WEBrick::HTTPServer.new(options)
-      @server.mount '/', Rackup::Handler::WEBrick, app
+      # `app` is the SequenceServer module: it provides config, logging and
+      # lifecycle callbacks used above, and #app the Rack application that
+      # serves the interface under its root path.
+      @server.mount '/', Rackup::Handler::WEBrick, app.app
       @server.start
     end
 

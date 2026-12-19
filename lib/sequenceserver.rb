@@ -13,6 +13,10 @@ module SequenceServer
   # Default location of configuration file.
   DEFAULT_CONFIG_FILE = '~/.sequenceserver.conf'.freeze
 
+  # Default subpath under which the web interface is served. Override with
+  # SEQUENCESERVER_ROOT_PATH (set it to '' or '/' to serve at the domain root).
+  DEFAULT_ROOT_PATH = '/sequenceserver'.freeze
+
   # Constant for denoting the path ~/.sequenceserver
   DOTDIR = File.expand_path('~/.sequenceserver').freeze
 
@@ -117,6 +121,27 @@ module SequenceServer
       Routes.call(env)
     end
 
+    # Path prefix under which the web interface is served, without a trailing
+    # slash ('' means the domain root).
+    def root_path
+      path = ENV.fetch('SEQUENCESERVER_ROOT_PATH', DEFAULT_ROOT_PATH).to_s.strip
+      return '' if path.empty? || path == '/'
+
+      path = "/#{path}" unless path.start_with?('/')
+      path.chomp('/')
+    end
+
+    # Rack application served by `sequenceserver` and by config.ru. The web
+    # interface is mounted at #root_path; '/' redirects there so that old
+    # bookmarks, relative links cached by browsers, and naive healthchecks
+    # keep working.
+    def app
+      prefix = root_path
+      return self if prefix.empty?
+
+      Rack::URLMap.new(prefix => self, '/' => root_redirect(prefix))
+    end
+
     # Run SequenceServer using WEBrick.
     def run
       Server.run(self)
@@ -141,8 +166,8 @@ module SequenceServer
       if ip_address
         puts '   To share your setup, try one of the following addresses. These'
         puts '   may only work within your home, office, or university network.'
-        puts "     -  http://#{ip_address}:#{config[:port]}"
-        puts "     -  http://#{hostname}:#{config[:port]}" if hostname
+        puts "     -  http://#{ip_address}:#{config[:port]}#{root_path}/"
+        puts "     -  http://#{hostname}:#{config[:port]}#{root_path}/" if hostname
         puts '   To share your setup with anyone in the world, ask your IT team'
         puts '   for a public IP address or consider the SequenceServer cloud'
         puts '   hosting service: https://sequenceserver.com/cloud'
@@ -180,6 +205,19 @@ module SequenceServer
     end
 
     private
+
+    def root_redirect(prefix)
+      lambda do |env|
+        if env['PATH_INFO'] == '/'
+          location = "#{prefix}/"
+          query = env['QUERY_STRING'].to_s
+          location += "?#{query}" unless query.empty?
+          [302, { 'location' => location }, []]
+        else
+          [404, { 'content-type' => 'text/plain' }, ["Not Found\n"]]
+        end
+      end
+    end
 
     def init_binaries
       if config[:bin]
@@ -265,7 +303,7 @@ module SequenceServer
     def server_url
       host = config[:host]
       host = 'localhost' if ['127.0.0.1', '0.0.0.0'].include?(host)
-      "http://#{host}:#{config[:port]}"
+      "http://#{host}:#{config[:port]}#{root_path}/"
     end
 
     # Returns a local ip adress.

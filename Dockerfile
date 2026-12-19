@@ -15,7 +15,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     gcc make patch && rm -rf /var/lib/apt/lists/*
 
 # Install gem dependencies using bundler.
-RUN bundle install --without=development
+RUN bundle config set --local without 'development'
+RUN bundle install
 
 ## Stage 2: BLAST+ binaries.
 # We will copy them from NCBI's docker image.
