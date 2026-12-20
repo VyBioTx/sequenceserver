@@ -112,6 +112,19 @@ database directory and exposes port 4567:
 The compose healthcheck probes `/sequenceserver/`. See the comments at the top
 of `compose.yaml` for database preparation and how to change the subpath.
 
+### MCP server for AI clients
+
+`mcp/` contains a standalone MCP (stdio) server that drives a running instance
+through its HTTP API - submit a BLAST search, poll it, collect result links.
+It is a separate Python process; nothing in the Ruby app changes.
+
+    cd mcp
+    pixi install
+    SEQ_SERVER_URL=http://localhost:4567/sequenceserver pixi run start
+
+See `mcp/README.md` for client configuration, the tool reference and known
+limitations.
+
 ### Making changes to the code
 
 During development, you should use `-D` option to run SequenceServer in development mode. In this mode, SequenceServer will log verbosely.

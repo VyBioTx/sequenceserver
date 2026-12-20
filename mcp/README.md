@@ -1,0 +1,166 @@
+# SequenceServer MCP server
+
+Small MCP (Model Context Protocol) server that lets an AI client drive a
+running SequenceServer instance: submit BLAST searches, poll them and collect
+result links. It is a separate process that only talks HTTP to SequenceServer,
+so nothing in the Ruby app has to change - it works against this fork and
+against a stock SequenceServer 3.x instance.
+
+Three tools:
+
+| tool | what it does |
+|---|---|
+| `run_blast(fasta, mode, databases, advanced?, wait_seconds?)` | queue a search, returns `job_id` (and the finished summary when `wait_seconds` covers it) |
+| `get_job_status(job_id, wait_seconds?)` | `pending` / `completed` / `failed` / `not_found` |
+| `get_job_result(job_id, formats?)` | result page URL + download URLs per format + a small summary |
+
+Transport is stdio. One server process keeps one HTTP session, which is what
+the CSRF token needs.
+
+## Requirements
+
+- Python 3.10+ and [pixi](https://pixi.sh); everything else is declared in
+  `pixi.toml` / `pyproject.toml`.
+- A reachable SequenceServer instance. This repo's `compose.yaml` serves one at
+  `http://<host>:4567/sequenceserver`.
+
+## Install
+
+```bash
+cd mcp
+pixi install
+```
+
+## Configure
+
+All configuration is environment variables:
+
+| variable | default | meaning |
+|---|---|---|
+| `SEQ_SERVER_URL` | `http://localhost:4567/sequenceserver` | Base URL **including the sub-path**. Trailing slash optional. |
+| `SEQ_SERVER_USER` | - | Basic Auth user (set when a reverse proxy protects the instance) |
+| `SEQ_SERVER_PASSWORD` | - | Basic Auth password |
+| `SEQ_SERVER_TIMEOUT` | `30` | Per-request HTTP timeout, seconds |
+| `SEQ_SERVER_VERIFY_TLS` | `true` | Set `false` for a self-signed HTTPS proxy |
+
+The sub-path matters: `SEQ_SERVER_URL=http://host:4567` would post to `/`, not
+to `/sequenceserver/`.
+
+## Run
+
+```bash
+cd mcp
+SEQ_SERVER_URL=http://192.168.16.36:4567/sequenceserver pixi run start
+```
+
+The process speaks MCP on stdin/stdout, so normally you let your MCP client
+launch it. Example client config:
+
+```json
+{
+  "mcpServers": {
+    "sequenceserver": {
+      "command": "pixi",
+      "args": ["run", "--manifest-path", "/srv/sequenceserver/mcp/pixi.toml", "start"],
+      "env": {
+        "SEQ_SERVER_URL": "http://192.168.16.36:4567/sequenceserver",
+        "SEQ_SERVER_USER": "optional",
+        "SEQ_SERVER_PASSWORD": "optional"
+      }
+    }
+  }
+}
+```
+
+## Using the tools
+
+Database ids are the `id` fields of `GET <base>/searchdata.json` (the search
+page's checkboxes use the same ids). You do not have to look them up first if
+you are unsure: passing a wrong id makes SequenceServer reject the submission
+and its message lists the valid ids, which the tool returns verbatim.
+
+Typical session:
+
+```text
+run_blast(fasta=">q1\nACGT...\n", mode="blastn", databases=["fe8da2fb..."],
+          advanced="-task megablast -evalue 1e-10", wait_seconds=60)
+  -> {"job_id": "f2dc9db4-...", "state": "pending", "web_url": ".../f2dc9db4-..."}
+
+get_job_status("f2dc9db4-...", wait_seconds=120)
+  -> {"state": "completed", "summary": {"program": "blastn", ...}}
+
+get_job_result("f2dc9db4-...")
+  -> {"web_url": ".../f2dc9db4-...",
+      "downloads": {"xml": ".../download/f2dc9db4-....xml", "std_tsv": "...", ...}}
+```
+
+`mode` is the BLAST program (`blastn`, `blastp`, `blastx`, `tblastn`,
+`tblastx`). BLAST *tasks* such as `megablast`, and any other BLAST+ switch,
+belong in `advanced` as a command-line fragment (`-task megablast -evalue 1e-5`).
+
+`get_job_result` formats: `xml`, `std_tsv`, `full_tsv`, `pairwise`, `csv`,
+`qa`, `qa_no_identity`, `fqa`, `fqa_no_identity`, `asn_text`, `archive`
+(default: `xml`, `std_tsv`, `full_tsv`, `pairwise`, `csv`).
+
+## Tests
+
+```bash
+cd mcp
+pixi run test        # unit tests, httpx mocked, no network
+pixi run test-e2e    # against a live instance, skipped unless SEQ_SERVER_URL is set
+```
+
+The E2E suite submits real searches, waits for them, downloads reports and
+checks that a doomed search (blastp against a nucleotide database) is reported
+as `failed`:
+
+```bash
+SEQ_SERVER_URL=http://192.168.16.36:4567/sequenceserver pixi run test-e2e
+```
+
+## How it talks to SequenceServer
+
+These are the behaviours the client depends on, all read from
+`lib/sequenceserver/routes.rb` and confirmed against a live v3.2.0 instance:
+
+- **CSRF.** v3 enables `Rack::Csrf` for every POST except `/cloud_share`. The
+  client first `GET`s the search page, keeps the session cookie it sets and
+  sends the `<meta name="_csrf">` token back in the `X-CSRF-Token` header. If a
+  token is stale (session expired) the submission is retried once against a
+  fresh session. `SKIP_CSRF_PROTECTION=true` on the server needs no client
+  change.
+- **Submission.** `POST <base>/` is a form post with `method`, `sequence`,
+  `advanced` and one repeated `databases[]` field per database. The answer is a
+  `303` whose `Location` is the job page; the job id is its last path segment.
+- **Polling.** `GET <base>/<job_id>.json` answers `202` while queued or running
+  and `200` with the report JSON when done. Redirects are not followed, so the
+  `Location`/status codes are seen as they are.
+- **Failure.** A search that dies inside BLAST+ answers `422` with a JSON error
+  body (`title`, `message`, `more_info`); the tool surfaces that as state
+  `failed`. Upstream only produces that error when the report page is polled,
+  which is why `get_job_status` is the place failures appear.
+- **Downloads.** `GET <base>/download/<job_id>.<format>` for the formats listed
+  in `BLAST::OUTFMT`.
+
+## Known limitations
+
+- **Queued vs running is not distinguishable.** SequenceServer answers `202`
+  for both, so `pending` covers both; `state_detail` says so. Use
+  `wait_seconds` to wait for a terminal state instead.
+- **No hit-level data.** The tools return links and a summary (program,
+  version, database titles, stats, query count), not alignments. Fetch `xml`
+  or `std_tsv` for the hits; `full_tsv` is very wide by design.
+- **Polling only.** The app has no webhook or streaming endpoint, so a long
+  search needs repeated `get_job_status` calls. `wait_seconds` blocks a single
+  call, nothing else.
+- **No database listing tool.** Not in scope; use `GET <base>/searchdata.json`
+  or trigger the id list through a rejected submission.
+- **Single instance per process.** One URL, one HTTP session; run several
+  server processes for several instances.
+- **Version coupling.** Tested against SequenceServer 3.2.0 (`/sequenceserver`
+  sub-path deployment). There is no OpenAPI and no version check; an upstream
+  route change is only noticed at request time.
+- **Uploads are text.** `fasta` is FASTA text or a path on the machine running
+  the MCP server; very large query files go through the form post as-is.
+- **Auth.** Self-hosted SequenceServer has no built-in authentication; Basic
+  Auth here only covers a proxy in front of it.
