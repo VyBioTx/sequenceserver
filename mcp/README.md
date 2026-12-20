@@ -14,8 +14,11 @@ Three tools:
 | `get_job_status(job_id, wait_seconds?)` | `pending` / `completed` / `failed` / `not_found` |
 | `get_job_result(job_id, formats?)` | result page URL + download URLs per format + a small summary |
 
-Transport is stdio. One server process keeps one HTTP session, which is what
-the CSRF token needs.
+Transport is stdio. One server process keeps one HTTP session (a CSRF token
+bound to its session cookie, refreshed when the server drops the session).
+Concurrent tool calls share that session, so the "fetch token + post form"
+step is serialised inside the server; the BLAST searches themselves still run
+in parallel on SequenceServer.
 
 ## Requirements
 
@@ -61,16 +64,20 @@ launch it. Example client config:
   "mcpServers": {
     "sequenceserver": {
       "command": "pixi",
-      "args": ["run", "--manifest-path", "/srv/sequenceserver/mcp/pixi.toml", "start"],
+      "args": ["run", "--manifest-path", "/absolute/path/to/sequenceserver/mcp/pixi.toml", "start"],
       "env": {
-        "SEQ_SERVER_URL": "http://192.168.16.36:4567/sequenceserver",
-        "SEQ_SERVER_USER": "optional",
-        "SEQ_SERVER_PASSWORD": "optional"
+        "SEQ_SERVER_URL": "http://192.168.16.36:4567/sequenceserver"
       }
     }
   }
 }
 ```
+
+Replace `--manifest-path` with the absolute path of `mcp/pixi.toml` on the
+machine running the client. Add `SEQ_SERVER_USER` / `SEQ_SERVER_PASSWORD` to
+`env` only when a reverse proxy in front of SequenceServer asks for Basic Auth;
+leave them out otherwise - a placeholder value would be sent as real
+credentials.
 
 ## Using the tools
 
@@ -125,9 +132,13 @@ These are the behaviours the client depends on, all read from
 
 - **CSRF.** v3 enables `Rack::Csrf` for every POST except `/cloud_share`. The
   client first `GET`s the search page, keeps the session cookie it sets and
-  sends the `<meta name="_csrf">` token back in the `X-CSRF-Token` header. If a
-  token is stale (session expired) the submission is retried once against a
-  fresh session. `SKIP_CSRF_PROTECTION=true` on the server needs no client
+  sends the `<meta name="_csrf">` token back in the `X-CSRF-Token` header. The
+  token belongs to that cookie, so fetching it is single-flight (an
+  `asyncio.Lock`) and submitting is serialised per session - otherwise
+  parallel `run_blast` calls leave the cookie jar and the token out of step
+  and the server answers 500 `Rack::Csrf::InvalidCsrfToken`. A rejected token
+  (`400`/`403`/`422`, or a `500` naming Rack::Csrf) is retried once against a
+  fresh token. `SKIP_CSRF_PROTECTION=true` on the server needs no client
   change.
 - **Submission.** `POST <base>/` is a form post with `method`, `sequence`,
   `advanced` and one repeated `databases[]` field per database. The answer is a

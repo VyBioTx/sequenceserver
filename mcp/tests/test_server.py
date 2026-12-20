@@ -87,3 +87,94 @@ def test_get_job_result_has_links():
         "xml": f"http://ss.test/sequenceserver/download/{JOB_ID}.xml",
         "std_tsv": f"http://ss.test/sequenceserver/download/{JOB_ID}.std_tsv",
     }
+
+
+def test_unreachable_server_is_state_error_not_mcp_exception():
+    """Connection failures must come back as state=error from every tool."""
+
+    def refuse(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("All connection attempts failed", request=request)
+
+    client = SequenceServerClient(
+        "http://ss.test/sequenceserver/", transport=httpx.MockTransport(refuse)
+    )
+    server.set_client(client)
+
+    async def scenario():
+        return await asyncio.gather(
+            server.run_blast(">q1\nACGT\n", "blastn", ["db1"]),
+            server.get_job_status(JOB_ID),
+            server.get_job_result(JOB_ID),
+        )
+
+    for result in run(scenario()):
+        assert result["state"] == "error"
+        assert result["error"].startswith("ConnectError:")
+        assert "SEQ_SERVER_URL" in result["hint"]
+
+
+def test_timeout_is_state_error():
+    def slow(request: httpx.Request) -> httpx.Response:
+        raise httpx.ReadTimeout("timed out", request=request)
+
+    client = SequenceServerClient(
+        "http://ss.test/sequenceserver/", transport=httpx.MockTransport(slow)
+    )
+    server.set_client(client)
+
+    result = run(server.get_job_status(JOB_ID))
+    assert result["state"] == "error"
+    assert "ReadTimeout" in result["error"]
+
+
+def test_concurrent_run_blast_never_reports_500():
+    """Three parallel run_blast calls on one session: no CSRF 500s.
+
+    The mock rejects with 422 (invalid database) only when the token matches
+    its cookie, and with the Rack 500 when it does not.
+    """
+    state = {"token": 0, "home_calls": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if request.method == "GET" and path == "/sequenceserver/":
+            state["home_calls"] += 1
+            state["token"] += 1
+            token = f"tok{state['token']}"
+            return httpx.Response(
+                200,
+                text=HOME_HTML.replace('content="T"', f'content="{token}"'),
+                headers={"set-cookie": f"rack.session.sequenceserver={token}; path=/"},
+            )
+        if request.method == "POST" and path == "/sequenceserver/":
+            given = request.headers.get("x-csrf-token", "")
+            if f"rack.session.sequenceserver={given}" not in request.headers.get("cookie", ""):
+                return httpx.Response(
+                    500, text="Internal Server Error Rack::Csrf::InvalidCsrfToken"
+                )
+            return httpx.Response(
+                422, json={"title": "Input error", "message": "Database id should be one of: db1"}
+            )
+        return httpx.Response(404, text="not mocked")
+
+    client = SequenceServerClient(
+        "http://ss.test/sequenceserver/", transport=httpx.MockTransport(handler)
+    )
+    server.set_client(client)
+
+    async def scenario():
+        async with client:
+            return await asyncio.gather(
+                *(
+                    server.run_blast(">q\nGATCGTACGTTAGC\n", "blastn", ["bogus-db"])
+                    for _ in range(3)
+                )
+            )
+
+    results = run(scenario())
+    assert len(results) == 3
+    for result in results:
+        assert result["state"] == "error"
+        assert "500" not in result["error"]
+        assert "Database id should be one of: db1" in result["error"]
+    assert state["home_calls"] == 1

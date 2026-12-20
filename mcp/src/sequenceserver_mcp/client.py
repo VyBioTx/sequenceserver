@@ -64,6 +64,11 @@ _CSRF_META = re.compile(r"""<meta\s+name=["']_csrf["']\s+content=["']([^"']*)["'
 _TAG = re.compile(r"<[^>]+>")
 _JOB_ID = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]*")
 
+_SUBPATH_HINT = (
+    "check that SEQ_SERVER_URL includes the sub-path the app is served under "
+    "(currently {base!r})"
+)
+
 
 class SequenceServerError(RuntimeError):
     """A request to SequenceServer failed.
@@ -166,6 +171,10 @@ class SequenceServerClient:
 
         self._auth = auth
         self._timeout = timeout
+        # Guards "fetch token + post form": the token is bound to the session
+        # cookie, so two coroutines refreshing either one concurrently would
+        # desynchronise them and the server answers 500 InvalidCsrfToken.
+        self._lock = asyncio.Lock()
         self._client = httpx.AsyncClient(
             base_url=self.base_url,
             auth=auth,
@@ -201,7 +210,9 @@ class SequenceServerClient:
         """Download URL for one report format."""
         return self._url(f"download/{_normalise_job_id(job_id)}.{fmt}")
 
-    def _request_error(self, response: httpx.Response, action: str) -> SequenceServerError:
+    def _request_error(
+        self, response: httpx.Response, action: str, *, hint: str | None = None
+    ) -> SequenceServerError:
         body: Any = None
         try:
             body = response.json()
@@ -218,6 +229,8 @@ class SequenceServerClient:
         summary = message or text or f"HTTP {response.status_code}"
         if title:
             summary = f"{title}: {summary}"
+        if hint:
+            summary = f"{summary} - {hint}"
         return SequenceServerError(
             f"{action} failed (HTTP {response.status_code}): {summary}",
             status_code=response.status_code,
@@ -226,12 +239,36 @@ class SequenceServerClient:
         )
 
     async def _csrf(self, *, force: bool = False) -> str:
+        """Return the CSRF token, fetching it at most once across coroutines.
+
+        Every ``GET /`` stores a fresh token in a new session cookie, so two
+        coroutines refreshing the token at the same time would leave the
+        cookie jar and the tokens out of step - the classic way to get a
+        ``Rack::Csrf::InvalidCsrfToken`` 500.  The lock makes the fetch
+        single-flight: whoever arrives first fetches, the rest reuse it.
+        """
         if self._csrf_token and not force:
             return self._csrf_token
 
+        async with self._lock:
+            # Another coroutine may have filled it while we waited.
+            if self._csrf_token and not force:
+                return self._csrf_token
+            return await self._fetch_csrf()
+
+    async def _fetch_csrf(self) -> str:
+        """``GET /`` and read the token out of it. Caller holds ``_lock``."""
         response = await self._client.get("")
         if response.status_code != 200:
-            raise self._request_error(response, "Fetching the search page for a CSRF token")
+            raise self._request_error(
+                response,
+                "Fetching the search page for a CSRF token",
+                hint=(
+                    _SUBPATH_HINT.format(base=self.base_url)
+                    if response.status_code in (302, 404)
+                    else None
+                ),
+            )
 
         match = _CSRF_META.search(response.text)
         if not match:
@@ -287,26 +324,35 @@ class SequenceServerClient:
         # repeated keys ourselves.
         body = urlencode(fields).encode("utf-8")
 
+        # The token and the cookie it belongs to must travel together, so the
+        # whole "fetch token, post form" step is serialised: concurrent
+        # run_blast calls from one session otherwise race on the cookie jar.
+        # Submitting is fast (the search runs in the background), so the lock
+        # costs nothing worth measuring.
         response: httpx.Response | None = None
-        for attempt in (0, 1):
-            token = await self._csrf(force=attempt == 1)
-            response = await self._client.post(
-                "",
-                content=body,
-                headers={
-                    "Content-Type": "application/x-www-form-urlencoded",
-                    "X-CSRF-Token": token,
-                    "Accept": "application/json",
-                },
-            )
-            if response.status_code in (302, 303, 307):
-                break
-            # A stale session cookie / expired token shows up as a 400/403/422
-            # CSRF error; retry once against a fresh session before failing.
-            if attempt == 0 and response.status_code in (400, 403, 422) and _is_csrf_problem(response):
-                self._csrf_token = None
-                continue
-            raise self._request_error(response, "POST / (submit BLAST job)")
+        async with self._lock:
+            token = self._csrf_token or await self._fetch_csrf()
+            for attempt in (0, 1):
+                response = await self._client.post(
+                    "",
+                    content=body,
+                    headers={
+                        "Content-Type": "application/x-www-form-urlencoded",
+                        "X-CSRF-Token": token,
+                        "Accept": "application/json",
+                    },
+                )
+                if response.status_code in (302, 303, 307):
+                    break
+                # A stale token shows up as 400/403/422, or as a 500 naming
+                # Rack::Csrf on some setups. Retry once with a fresh one;
+                # a plain Input error (422 about the database ids) does not
+                # mention CSRF and is raised as is.
+                if attempt == 0 and _is_csrf_problem(response):
+                    self._csrf_token = None
+                    token = await self._fetch_csrf()
+                    continue
+                raise self._request_error(response, "POST / (submit BLAST job)")
 
         assert response is not None
         location = response.headers.get("location")
@@ -335,7 +381,12 @@ class SequenceServerClient:
             return {
                 **base,
                 "state": "not_found",
-                "state_detail": "No such job on this server (wrong id, or the job was deleted).",
+                "state_detail": (
+                    "No such job on this server (wrong id, or the job was "
+                    "deleted). If every id looks wrong, check that "
+                    "SEQ_SERVER_URL includes the sub-path the app is served "
+                    f"under (currently {self.base_url!r})."
+                ),
             }
         if response.status_code == 200:
             try:
@@ -432,6 +483,12 @@ class SequenceServerClient:
         }
 
 
+_CSRF_STATUSES = (400, 403, 422, 500)
+
+
 def _is_csrf_problem(response: httpx.Response) -> bool:
-    text = (response.text or "").lower()
-    return "csrf" in text
+    """True for a rejected token, whether Rack answers 4xx or 500."""
+    return (
+        response.status_code in _CSRF_STATUSES
+        and "csrf" in (response.text or "").lower()
+    )

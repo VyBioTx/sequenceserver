@@ -388,3 +388,138 @@ def test_base_url_environment_override(monkeypatch):
     client = SequenceServerClient()
     assert client.base_url == "http://192.168.16.36:4567/sequenceserver/"
     run(client.aclose())
+
+
+def test_csrf_fetch_is_single_flight_under_concurrency():
+    """Three concurrent submissions must share one token, never a stale pair.
+
+    The mock behaves like Rack::Session::Cookie: every GET / issues a new
+    token *and* a new session cookie, and a POST whose token is not the one
+    in its cookie gets the 500 Rack::Csrf raises.
+    """
+    state = {"home_calls": 0, "post_calls": 0, "token": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if request.method == "GET" and path == "/sequenceserver/":
+            state["home_calls"] += 1
+            state["token"] += 1
+            token = f"tok{state['token']}"
+            return httpx.Response(
+                200,
+                text=HOME_HTML.replace(CSRF, token),
+                headers={"set-cookie": f"rack.session.sequenceserver={token}; path=/"},
+            )
+        if request.method == "POST" and path == "/sequenceserver/":
+            state["post_calls"] += 1
+            given = request.headers.get("x-csrf-token", "")
+            cookie = request.headers.get("cookie", "")
+            if f"rack.session.sequenceserver={given}" not in cookie:
+                return httpx.Response(
+                    500, text="Internal Server Error Rack::Csrf::InvalidCsrfToken"
+                )
+            # The database id is validated only after the CSRF check.
+            return httpx.Response(
+                422,
+                json={"title": "Input error", "message": "Database id should be one of: db1"},
+            )
+        return httpx.Response(404, text="not mocked")
+
+    client = SequenceServerClient(
+        BASE, transport=httpx.MockTransport(handler)
+    )
+
+    async def scenario():
+        async def one():
+            # The client may raise, or the tool may turn it into state=error;
+            # either way it must never be a 500 CSRF rejection.
+            try:
+                await client.submit(">q\nGATCGTACGTTAGCCGGATCCTAGGCTAACGT\n", "blastn", ["bogus-db"])
+                return "accepted"
+            except SequenceServerError as exc:
+                assert exc.status_code == 422, exc.message
+                return "rejected"
+
+        async with client:
+            return await asyncio.gather(*(one() for _ in range(3)))
+
+    results = run(scenario())
+    assert results == ["rejected", "rejected", "rejected"]
+    assert state["home_calls"] == 1  # single-flight, not one fetch per call
+    assert state["post_calls"] == 3
+
+
+def test_csrf_500_naming_rack_csrf_is_retried():
+    calls = {"post": 0, "home": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if request.method == "GET" and path == "/sequenceserver/":
+            calls["home"] += 1
+            return home(request)
+        if request.method == "POST":
+            calls["post"] += 1
+            if calls["post"] == 1:
+                return httpx.Response(
+                    500, text="Internal Server Error\nRack::Csrf::InvalidCsrfToken"
+                )
+            return accepted(request)
+        return httpx.Response(404)
+
+    client = SequenceServerClient(BASE, transport=httpx.MockTransport(handler))
+
+    async def scenario():
+        async with client:
+            return await client.submit(">q1\nACGT\n", "blastn", ["db1"])
+
+    assert run(scenario()) == JOB_ID
+    assert calls == {"post": 2, "home": 2}
+
+
+def test_missing_subpath_is_named_in_the_csrf_error():
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/":
+            return httpx.Response(302, headers={"location": "/sequenceserver/"})
+        return httpx.Response(404, text="not found")
+
+    client = SequenceServerClient(
+        "http://ss.test/", transport=httpx.MockTransport(handler)
+    )
+
+    async def scenario():
+        async with client:
+            return await client.submit(">q1\nACGT\n", "blastn", ["db1"])
+
+    with pytest.raises(SequenceServerError) as info:
+        run(scenario())
+    message = info.value.message
+    assert "302" in message
+    assert "SEQ_SERVER_URL" in message and "sub-path" in message
+
+
+def test_missing_subpath_404_also_mentions_subpath():
+    recorder = Recorder({("GET", "/"): httpx.Response(404, text="nope")})
+    client = SequenceServerClient(
+        "http://ss.test/", transport=httpx.MockTransport(recorder)
+    )
+
+    async def scenario():
+        async with client:
+            return await client.submit(">q1\nACGT\n", "blastn", ["db1"])
+
+    with pytest.raises(SequenceServerError, match="sub-path"):
+        run(scenario())
+
+
+def test_not_found_job_hints_at_the_sub_path():
+    recorder = Recorder(
+        {("GET", f"/sequenceserver/{JOB_ID}.json"): httpx.Response(404)}
+    )
+
+    async def scenario():
+        async with client_for(recorder) as client:
+            return await client.status(JOB_ID)
+
+    state = run(scenario())
+    assert state["state"] == "not_found"
+    assert "SEQ_SERVER_URL" in state["state_detail"]

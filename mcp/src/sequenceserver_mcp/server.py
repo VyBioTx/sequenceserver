@@ -15,6 +15,7 @@ import os
 import sys
 from typing import Any, Sequence
 
+import httpx
 from mcp.server.fastmcp import FastMCP
 
 from .client import (
@@ -64,13 +65,35 @@ def _read_fasta(fasta: str) -> str:
     return text
 
 
-def _failure(exc: SequenceServerError) -> dict[str, Any]:
-    payload: dict[str, Any] = {"state": "error", "error": exc.message}
-    if exc.title:
-        payload["title"] = exc.title
-    if exc.more_info:
-        payload["more_info"] = exc.more_info
-    return payload
+def _failure(exc: Exception) -> dict[str, Any]:
+    """Turn any client-side failure into the tools' ``state=error`` shape.
+
+    ``SequenceServerError`` carries the server's own message; an
+    ``httpx.HTTPError`` means the server could not be reached at all (DNS,
+    connect, read timeout, TLS), which callers should see the same way
+    instead of as an MCP-level exception.
+    """
+    if isinstance(exc, SequenceServerError):
+        payload: dict[str, Any] = {"state": "error", "error": exc.message}
+        if exc.title:
+            payload["title"] = exc.title
+        if exc.more_info:
+            payload["more_info"] = exc.more_info
+        return payload
+
+    return {
+        "state": "error",
+        "error": f"{type(exc).__name__}: {exc}",
+        "hint": (
+            "Could not reach the SequenceServer - check SEQ_SERVER_URL "
+            "(including the sub-path), network reachability and, for HTTPS, "
+            "SEQ_SERVER_VERIFY_TLS."
+        ),
+    }
+
+
+# Errors the tools translate into state=error instead of letting them escape.
+_CLIENT_ERRORS = (SequenceServerError, httpx.HTTPError)
 
 
 @mcp.tool()
@@ -101,9 +124,16 @@ async def run_blast(
         job_id = await client.submit(
             _read_fasta(fasta), mode, list(databases), advanced
         )
-        state = await client.wait(job_id, wait_seconds=wait_seconds)
-    except SequenceServerError as exc:
+    except _CLIENT_ERRORS as exc:
         return _failure(exc)
+
+    try:
+        state = await client.wait(job_id, wait_seconds=wait_seconds)
+    except _CLIENT_ERRORS as exc:
+        # The job exists; keep its id so the caller can still poll it.
+        payload = _failure(exc)
+        payload["job_id"] = job_id
+        return payload
 
     payload: dict[str, Any] = {
         "job_id": state["job_id"],
@@ -111,8 +141,11 @@ async def run_blast(
         "web_url": state["web_url"],
     }
     if state["state"] == "completed":
-        summary = (await client.result(state["job_id"]))["summary"]
-        payload["summary"] = summary
+        try:
+            payload["summary"] = (await client.result(state["job_id"]))["summary"]
+        except _CLIENT_ERRORS as exc:
+            # The search itself succeeded; only the summary fetch failed.
+            payload["summary_error"] = _failure(exc)["error"]
     elif state["state"] == "failed":
         payload["error"] = state.get("error") or "BLAST job failed"
         if state.get("title"):
@@ -138,7 +171,7 @@ async def get_job_status(job_id: str, wait_seconds: int = 0) -> dict[str, Any]:
     client = get_client()
     try:
         state = await client.wait(job_id, wait_seconds=wait_seconds)
-    except SequenceServerError as exc:
+    except _CLIENT_ERRORS as exc:
         return _failure(exc)
 
     payload = {
@@ -183,7 +216,7 @@ async def get_job_result(
     client = get_client()
     try:
         return await client.result(job_id, formats or DEFAULT_RESULT_FORMATS)
-    except SequenceServerError as exc:
+    except _CLIENT_ERRORS as exc:
         return _failure(exc)
 
 
