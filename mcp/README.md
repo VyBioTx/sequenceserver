@@ -14,7 +14,14 @@ Three tools:
 | `get_job_status(job_id, wait_seconds?)` | `pending` / `completed` / `failed` / `not_found` |
 | `get_job_result(job_id, formats?)` | result page URL + download URLs per format + a small summary |
 
-Transport is stdio. One server process keeps one HTTP session (a CSRF token
+Two transports, one server:
+
+| transport | when |
+|---|---|
+| `stdio` (default) | a local MCP client (Claude Desktop, Cursor, opencode...) launches the process itself |
+| `http` (Streamable HTTP) | the server runs as a service and clients connect to a URL; this is what `compose.yaml` deploys |
+
+One server process keeps one HTTP session against SequenceServer (a CSRF token
 bound to its session cookie, refreshed when the server drops the session).
 Concurrent tool calls share that session, so the "fetch token + post form"
 step is serialised inside the server; the BLAST searches themselves still run
@@ -45,11 +52,16 @@ All configuration is environment variables:
 | `SEQ_SERVER_PASSWORD` | - | Basic Auth password |
 | `SEQ_SERVER_TIMEOUT` | `30` | Per-request HTTP timeout, seconds |
 | `SEQ_SERVER_VERIFY_TLS` | `true` | Set `false` for a self-signed HTTPS proxy |
+| `SEQ_MCP_TRANSPORT` | `stdio` | `stdio` or `http` (Streamable HTTP) |
+| `SEQ_MCP_HOST` | `0.0.0.0` | HTTP only: bind address |
+| `SEQ_MCP_PORT` | `8000` | HTTP only: bind port |
+| `SEQ_MCP_PATH` | `/mcp` | HTTP only: endpoint path |
+| `SEQ_MCP_AUTH_TOKEN` | - | HTTP only: if set, every request needs `Authorization: Bearer <token>` |
 
 The sub-path matters: `SEQ_SERVER_URL=http://host:4567` would post to `/`, not
 to `/sequenceserver/`.
 
-## Run
+## Run: stdio (local client)
 
 ```bash
 cd mcp
@@ -78,6 +90,85 @@ machine running the client. Add `SEQ_SERVER_USER` / `SEQ_SERVER_PASSWORD` to
 `env` only when a reverse proxy in front of SequenceServer asks for Basic Auth;
 leave them out otherwise - a placeholder value would be sent as real
 credentials.
+
+## Run: HTTP, as a service
+
+```bash
+cd mcp
+pixi run start-http      # = SEQ_MCP_TRANSPORT=http pixi run start
+```
+
+or with Docker:
+
+```bash
+cd mcp
+docker build -t sequenceserver-mcp:local .
+docker run -d --name sequenceserver-mcp -p 8000:8000 \
+  -e SEQ_SERVER_URL=http://192.168.16.36:4567/sequenceserver \
+  sequenceserver-mcp:local
+```
+
+The endpoint is `http://<host>:8000/mcp`, and the container health check
+probes that same path (`python -m sequenceserver_mcp.healthcheck`; any HTTP
+answer, including a 401, counts as healthy).
+
+Client config for the HTTP transport - the client connects to the URL instead
+of spawning a process:
+
+```json
+{
+  "mcpServers": {
+    "sequenceserver": {
+      "type": "http",
+      "url": "http://192.168.16.36:8000/mcp",
+      "headers": { "Authorization": "Bearer <SEQ_MCP_AUTH_TOKEN>" }
+    }
+  }
+}
+```
+
+Drop the `headers` block when `SEQ_MCP_AUTH_TOKEN` is not set on the server.
+
+### With `compose.yaml`
+
+`compose.yaml` in the repo root already has an `mcp` service: it builds
+`mcp/Dockerfile`, waits for `web` to be healthy, talks to it over the compose
+network (`SEQ_SERVER_URL=http://web:4567/sequenceserver`), maps port 8000 and
+restarts unless stopped:
+
+```bash
+docker compose up -d mcp          # web must be up (or: docker compose up -d)
+curl -i http://127.0.0.1:8000/mcp # 400/406 = up; 401 = up, token required
+```
+
+To require a token there, uncomment `SEQ_MCP_AUTH_TOKEN` in the service's
+`environment` and send the same value from the client.
+
+### Security: the HTTP endpoint is open by default
+
+SequenceServer has no authentication of its own, and neither does the MCP
+endpoint unless you set `SEQ_MCP_AUTH_TOKEN`. On a LAN that means anyone who
+reaches `http://<host>:8000/mcp` can submit BLAST searches and read their
+results - the same exposure the web UI already has, with one more port.
+
+- Set `SEQ_MCP_AUTH_TOKEN` (a long random string) and send it as
+  `Authorization: Bearer ...`. A missing or wrong token gets `401` with
+  `WWW-Authenticate: Bearer`.
+- Or do not publish the port at all (`"127.0.0.1:8000:8000"` in
+  `compose.yaml`) and reach it over an SSH tunnel or a private network.
+- The token is a shared secret compared per request; it is not per-user, not
+  revocable per client, and it travels in clear text over plain HTTP. Put TLS
+  in front if the network is not trusted.
+
+### Picking a transport
+
+- Local, single-user client: `stdio`. No port, nothing to authenticate, the
+  client owns the process lifetime.
+- Shared/always-on: `http`, ideally with `SEQ_MCP_AUTH_TOKEN`, so several
+  clients (and several machines) can use one server without each installing
+  Python.
+- A `stdio` client cannot talk to the HTTP endpoint and vice versa; it is the
+  same tools either way, so moving between them is only a config change.
 
 ## Using the tools
 

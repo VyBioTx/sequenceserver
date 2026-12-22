@@ -15,6 +15,8 @@ sequenceserver-mcp = { path = ".", editable = true }
 [tasks]
 # stdio server: point it at an instance with SEQ_SERVER_URL
 start = "sequenceserver-mcp"
+# persistent server on SEQ_MCP_HOST:SEQ_MCP_PORT (default 0.0.0.0:8000/mcp)
+start-http = { cmd = "sequenceserver-mcp", env = { SEQ_MCP_TRANSPORT = "http" } }
 # unit tests, no network (httpx is mocked)
 test = "pytest -q -m 'not e2e'"
 # end-to-end run against a live instance: SEQ_SERVER_URL=... pixi run test-e2e

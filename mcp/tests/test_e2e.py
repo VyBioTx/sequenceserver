@@ -13,11 +13,18 @@ nucleotide database from /searchdata.json is used.  ``SEQ_SERVER_USER`` /
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 
+import httpx
 import pytest
+from mcp import ClientSession
+from mcp.client.streamable_http import streamable_http_client
 
+from sequenceserver_mcp import server
 from sequenceserver_mcp.client import SequenceServerClient, SequenceServerError
+
+from conftest import serve
 
 URL = os.environ.get("SEQ_SERVER_URL")
 
@@ -115,3 +122,40 @@ def test_unknown_database_is_rejected_at_submit():
 
     with pytest.raises(SequenceServerError):
         run(scenario())
+
+
+def test_http_transport_runs_a_real_blast():
+    """The persistent transport, wired to the live instance, end to end."""
+    db = nucleotide_db()
+
+    async def scenario(port: int):
+        async with httpx.AsyncClient(timeout=300) as http_client:
+            async with streamable_http_client(
+                f"http://127.0.0.1:{port}/mcp", http_client=http_client
+            ) as (read, write, _session_id):
+                async with ClientSession(read, write) as session:
+                    await session.initialize()
+                    tools = [tool.name for tool in (await session.list_tools()).tools]
+                    submitted = await session.call_tool(
+                        "run_blast",
+                        {
+                            "fasta": QUERY,
+                            "mode": "blastn",
+                            "databases": [db],
+                            "wait_seconds": 180,
+                        },
+                    )
+                    job = json.loads(submitted.content[0].text)
+                    result = await session.call_tool(
+                        "get_job_result", {"job_id": job["job_id"], "formats": ["std_tsv"]}
+                    )
+                    return tools, job, json.loads(result.content[0].text)
+
+    # No client injected: the tools use SEQ_SERVER_URL like the real process.
+    server.set_client(None)
+    with serve() as port:
+        tools, job, result = run(scenario(port))
+
+    assert set(tools) == {"run_blast", "get_job_status", "get_job_result"}
+    assert job["state"] == "completed", job
+    assert result["downloads"]["std_tsv"].endswith(".std_tsv")

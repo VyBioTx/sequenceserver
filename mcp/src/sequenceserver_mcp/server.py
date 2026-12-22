@@ -6,23 +6,41 @@ Three tools, matching what the web UI does in a browser:
     get_job_status   poll one job
     get_job_result   result page + download links once a job is done
 
+Two transports:
+
+    stdio (default)  the MCP client launches this process
+    http             this process runs standalone and clients connect to a URL
+
 Configuration is read from the environment, see README.md.
 """
 
 from __future__ import annotations
 
+import hmac
 import os
 import sys
 from typing import Any, Sequence
 
 import httpx
 from mcp.server.fastmcp import FastMCP
+from starlette.datastructures import Headers
+from starlette.responses import JSONResponse
+from starlette.types import ASGIApp, Receive, Scope, Send
 
 from .client import (
     DEFAULT_RESULT_FORMATS,
     SequenceServerClient,
     SequenceServerError,
 )
+
+DEFAULT_HTTP_HOST = "0.0.0.0"
+DEFAULT_HTTP_PORT = 8000
+DEFAULT_HTTP_PATH = "/mcp"
+
+# Binding one of these keeps the SDK's Host allowlist (DNS rebinding
+# protection); any other bind is reachable by address, so the allowlist cannot
+# mean anything and access control is SEQ_MCP_AUTH_TOKEN's job.
+_LOOPBACK_HOSTS = ("127.0.0.1", "localhost", "::1")
 
 mcp = FastMCP(
     "sequenceserver",
@@ -220,10 +238,110 @@ async def get_job_result(
         return _failure(exc)
 
 
+class BearerAuthMiddleware:
+    """Shared-secret gate for the HTTP transport.
+
+    SequenceServer itself has no authentication, and an HTTP MCP endpoint on
+    the LAN lets anyone who reaches it run BLAST searches, so setting
+    ``SEQ_MCP_AUTH_TOKEN`` is the only access control there is.  Without the
+    token the endpoint stays open, exactly like the web UI.
+    """
+
+    def __init__(self, app: ASGIApp, token: str) -> None:
+        self.app = app
+        self._expected = f"Bearer {token}".encode()
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        provided = Headers(scope=scope).get("authorization", "").encode()
+        if not hmac.compare_digest(provided, self._expected):
+            response = JSONResponse(
+                {
+                    "error": "unauthorized",
+                    "detail": (
+                        "Send 'Authorization: Bearer <SEQ_MCP_AUTH_TOKEN>' with "
+                        "every request."
+                    ),
+                },
+                status_code=401,
+                headers={"WWW-Authenticate": "Bearer"},
+            )
+            await response(scope, receive, send)
+            return
+
+        await self.app(scope, receive, send)
+
+
+def build_http_app(
+    *,
+    host: str = DEFAULT_HTTP_HOST,
+    port: int = DEFAULT_HTTP_PORT,
+    path: str = DEFAULT_HTTP_PATH,
+    token: str | None = None,
+) -> ASGIApp:
+    """Streamable-HTTP app for the persistent deployment.
+
+    The SDK keeps one session manager per FastMCP instance and it may only be
+    started once, so a rebuild (tests, or a second ``build_http_app`` call in
+    one process) drops the cached one first.
+    """
+    mcp.settings.host = host
+    mcp.settings.port = port
+    mcp.settings.streamable_http_path = path
+    if host not in _LOOPBACK_HOSTS:
+        # No Host allowlist can be enforced when the bind address is not a
+        # name the client had to know in advance.
+        mcp.settings.transport_security = None
+    mcp._session_manager = None  # noqa: SLF001 - single-shot in the SDK
+
+    app: ASGIApp = mcp.streamable_http_app()
+    if token:
+        app = BearerAuthMiddleware(app, token)
+    return app
+
+
+def run_http(
+    *,
+    host: str | None = None,
+    port: int | None = None,
+    path: str | None = None,
+    token: str | None = None,
+) -> None:
+    """Serve MCP over Streamable HTTP (``SEQ_MCP_TRANSPORT=http``)."""
+    import uvicorn
+
+    bind_host = host or os.environ.get("SEQ_MCP_HOST") or DEFAULT_HTTP_HOST
+    bind_port = int(port or os.environ.get("SEQ_MCP_PORT") or DEFAULT_HTTP_PORT)
+    endpoint = path or os.environ.get("SEQ_MCP_PATH") or DEFAULT_HTTP_PATH
+    auth_token = token if token is not None else os.environ.get("SEQ_MCP_AUTH_TOKEN")
+
+    app = build_http_app(
+        host=bind_host, port=bind_port, path=endpoint, token=auth_token or None
+    )
+    print(
+        f"sequenceserver-mcp: streamable HTTP on http://{bind_host}:{bind_port}{endpoint}"
+        + (" (bearer token required)" if auth_token else " (no authentication)"),
+        file=sys.stderr,
+        flush=True,
+    )
+    uvicorn.run(app, host=bind_host, port=bind_port, log_level="info")
+
+
 def main() -> None:
-    """Console entry point: speak MCP over stdio."""
+    """Console entry point. ``SEQ_MCP_TRANSPORT`` picks the transport."""
+    transport = (os.environ.get("SEQ_MCP_TRANSPORT") or "stdio").strip().lower()
     try:
-        mcp.run()
+        if transport in ("http", "streamable-http", "streamable_http"):
+            run_http()
+        elif transport == "stdio":
+            mcp.run()
+        else:
+            raise SystemExit(
+                f"SEQ_MCP_TRANSPORT must be 'stdio' or 'http', got {transport!r}"
+            )
     except KeyboardInterrupt:  # pragma: no cover - interactive stop
         sys.exit(130)
 

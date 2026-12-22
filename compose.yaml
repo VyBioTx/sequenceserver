@@ -13,6 +13,9 @@
 # 界面地址：http://<host>:4567/sequenceserver/
 #   应用默认就挂在 /sequenceserver 下；访问 / 会 302 跳到 /sequenceserver/。
 #   想改子路径：设置环境变量 SEQUENCESERVER_ROOT_PATH=/your/prefix（'' 表示根路径）。
+#
+# MCP 地址：http://<host>:8000/mcp（mcp 服务，Streamable HTTP，给 AI 客户端用）
+#   默认无认证；设 SEQ_MCP_AUTH_TOKEN 后要求 Authorization: Bearer <token>。
 
 name: sequenceserver
 
@@ -52,6 +55,47 @@ services:
       timeout: 10s
       retries: 3
       start_period: 60s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  # 常驻 MCP server（Streamable HTTP）：给 AI 客户端调 BLAST 用。
+  # 地址：http://<host>:8000/mcp
+  #   ⚠️ web 本身没有认证，MCP 端点等于把 BLAST 提交能力开放给同网段。
+  #      要收紧就设 SEQ_MCP_AUTH_TOKEN（客户端带 Authorization: Bearer <token>），
+  #      或把下面的 ports 改成 "127.0.0.1:8000:8000"。
+  mcp:
+    build:
+      context: ./mcp
+      dockerfile: Dockerfile
+    image: sequenceserver-mcp:local
+    container_name: sequenceserver-mcp
+    # 等 web 健康后再起，避免开局就报 SEQ_SERVER_URL 连不上
+    depends_on:
+      web:
+        condition: service_healthy
+    restart: unless-stopped
+    ports:
+      - "0.0.0.0:8000:8000"
+    environment:
+      TZ: Asia/Shanghai
+      SEQ_MCP_TRANSPORT: http
+      SEQ_MCP_HOST: 0.0.0.0
+      SEQ_MCP_PORT: "8000"
+      SEQ_MCP_PATH: /mcp
+      # 容器内直连 web 服务（走 compose 网络，不经过宿主机端口）
+      SEQ_SERVER_URL: http://web:4567/sequenceserver
+      # 可选：设了就要求 Authorization: Bearer <token>
+      # SEQ_MCP_AUTH_TOKEN: change-me
+    healthcheck:
+      # GET /mcp 匿名会拿到 400/406（或开 token 时的 401），只要能回 HTTP 就算健康
+      test: ["CMD", "python", "-m", "sequenceserver_mcp.healthcheck"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
     logging:
       driver: json-file
       options:
