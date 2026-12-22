@@ -108,6 +108,10 @@ docker run -d --name sequenceserver-mcp -p 8000:8000 \
   sequenceserver-mcp:local
 ```
 
+The image is built on `python:3.12-slim`; on a host that cannot reach Docker
+Hub, point it at a local mirror or copy with
+`docker build --build-arg PYTHON_IMAGE=<your python:3.12-slim tag> .`.
+
 The endpoint is `http://<host>:8000/mcp`, and the container health check
 probes that same path (`python -m sequenceserver_mcp.healthcheck`; any HTTP
 answer, including a 401, counts as healthy).
