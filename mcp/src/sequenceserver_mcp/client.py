@@ -109,6 +109,14 @@ def _normalise_base_url(base_url: str | None) -> str:
     return raw.rstrip("/") + "/"
 
 
+def _public_base_url(explicit: str | None, call_base: str) -> str:
+    """Base URL for links, falling back to the URL this process calls."""
+    raw = (explicit if explicit is not None else os.environ.get("SEQ_SERVER_PUBLIC_URL")) or ""
+    if not raw.strip():
+        return call_base
+    return _normalise_base_url(raw)
+
+
 def _job_id_from_location(location: str) -> str:
     """``http://host/sequenceserver/<job_id>`` or ``/sequenceserver/<job_id>``."""
     path = httpx.URL(location).path
@@ -140,6 +148,8 @@ class SequenceServerClient:
     Configuration comes from the constructor, falling back to the environment:
 
     ``SEQ_SERVER_URL``    base URL including the sub-path
+    ``SEQ_SERVER_PUBLIC_URL`` base URL used only to build the links handed
+                          back to the caller (defaults to ``SEQ_SERVER_URL``)
     ``SEQ_SERVER_USER``   Basic Auth user (optional)
     ``SEQ_SERVER_PASSWORD`` Basic Auth password (optional)
     ``SEQ_SERVER_TIMEOUT`` per-request timeout in seconds (default 30)
@@ -150,6 +160,7 @@ class SequenceServerClient:
         self,
         base_url: str | None = None,
         *,
+        public_url: str | None = None,
         username: str | None = None,
         password: str | None = None,
         timeout: float | None = None,
@@ -157,6 +168,11 @@ class SequenceServerClient:
         transport: httpx.AsyncBaseTransport | None = None,
     ) -> None:
         self.base_url = _normalise_base_url(base_url)
+        # Links are followed by the person/agent that called this server, not
+        # by this server. Under compose the call URL is the container name
+        # (http://web:4567/...), which nobody outside the network can open, so
+        # the two are configurable separately.
+        self.public_url = _public_base_url(public_url, self.base_url)
 
         user = username if username is not None else os.environ.get("SEQ_SERVER_USER")
         secret = (
@@ -202,13 +218,16 @@ class SequenceServerClient:
     def _url(self, path: str = "") -> str:
         return self.base_url + path.lstrip("/")
 
+    def _public(self, path: str = "") -> str:
+        return self.public_url + path.lstrip("/")
+
     def job_url(self, job_id: str) -> str:
         """Human-facing result page."""
-        return self._url(_normalise_job_id(job_id))
+        return self._public(_normalise_job_id(job_id))
 
     def download_url(self, job_id: str, fmt: str) -> str:
         """Download URL for one report format."""
-        return self._url(f"download/{_normalise_job_id(job_id)}.{fmt}")
+        return self._public(f"download/{_normalise_job_id(job_id)}.{fmt}")
 
     def _request_error(
         self, response: httpx.Response, action: str, *, hint: str | None = None

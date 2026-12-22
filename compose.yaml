@@ -87,6 +87,11 @@ services:
       SEQ_MCP_PATH: /mcp
       # 容器内直连 web 服务（走 compose 网络，不经过宿主机端口）
       SEQ_SERVER_URL: http://web:4567/sequenceserver
+      # 工具返回的结果页/下载链接用这个地址拼：客户端在宿主机或局域网里，
+      # 打不开容器内服务名 web，所以这里必须是宿主对外的地址。
+      # 默认值按本机部署（192.168.16.36）写，换了宿主/IP 就改这里，
+      # 或在 .env / shell 里 export SEQ_SERVER_PUBLIC_URL=... 覆盖。
+      SEQ_SERVER_PUBLIC_URL: ${SEQ_SERVER_PUBLIC_URL:-http://192.168.16.36:4567/sequenceserver}
       # 可选：设了就要求 Authorization: Bearer <token>
       # SEQ_MCP_AUTH_TOKEN: change-me
     healthcheck:

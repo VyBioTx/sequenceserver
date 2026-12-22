@@ -48,6 +48,7 @@ All configuration is environment variables:
 | variable | default | meaning |
 |---|---|---|
 | `SEQ_SERVER_URL` | `http://localhost:4567/sequenceserver` | Base URL **including the sub-path**. Trailing slash optional. |
+| `SEQ_SERVER_PUBLIC_URL` | falls back to `SEQ_SERVER_URL` | Base URL used **only** to build `web_url` and download links, i.e. the address the caller can open. Set it when this server reaches SequenceServer by a name the caller cannot (compose: `http://web:4567/sequenceserver`) |
 | `SEQ_SERVER_USER` | - | Basic Auth user (set when a reverse proxy protects the instance) |
 | `SEQ_SERVER_PASSWORD` | - | Basic Auth password |
 | `SEQ_SERVER_TIMEOUT` | `30` | Per-request HTTP timeout, seconds |
@@ -148,6 +149,13 @@ curl -i http://127.0.0.1:8000/mcp # 400/406 = up; 401 = up, token required
 To require a token there, uncomment `SEQ_MCP_AUTH_TOKEN` in the service's
 `environment` and send the same value from the client.
 
+Because the call URL there is the container name, the links the tools return
+would be unreachable from a browser on the LAN. The service therefore also
+sets `SEQ_SERVER_PUBLIC_URL` (default
+`http://192.168.16.36:4567/sequenceserver` in this repo) - change it to the
+host address clients actually use, either by editing `compose.yaml` or with
+`SEQ_SERVER_PUBLIC_URL=... docker compose up -d mcp`.
+
 ### Security: the HTTP endpoint is open by default
 
 SequenceServer has no authentication of its own, and neither does the MCP
@@ -158,6 +166,10 @@ results - the same exposure the web UI already has, with one more port.
 - Set `SEQ_MCP_AUTH_TOKEN` (a long random string) and send it as
   `Authorization: Bearer ...`. A missing or wrong token gets `401` with
   `WWW-Authenticate: Bearer`.
+- Binding anything other than loopback (`0.0.0.0`, the default, and what
+  `compose.yaml` does) also turns off the SDK's Host allowlist, so there is no
+  DNS-rebinding protection left: the exposure is exactly "whoever can reach
+  that port".
 - Or do not publish the port at all (`"127.0.0.1:8000:8000"` in
   `compose.yaml`) and reach it over an SSH tunnel or a private network.
 - The token is a shared secret compared per request; it is not per-user, not

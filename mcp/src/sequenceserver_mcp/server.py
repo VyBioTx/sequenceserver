@@ -249,15 +249,15 @@ class BearerAuthMiddleware:
 
     def __init__(self, app: ASGIApp, token: str) -> None:
         self.app = app
-        self._expected = f"Bearer {token}".encode()
+        self._token = token
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] != "http":
             await self.app(scope, receive, send)
             return
 
-        provided = Headers(scope=scope).get("authorization", "").encode()
-        if not hmac.compare_digest(provided, self._expected):
+        provided = Headers(scope=scope).get("authorization", "")
+        if not _bearer_matches(provided, self._token):
             response = JSONResponse(
                 {
                     "error": "unauthorized",
@@ -273,6 +273,14 @@ class BearerAuthMiddleware:
             return
 
         await self.app(scope, receive, send)
+
+
+def _bearer_matches(header_value: str, token: str) -> bool:
+    """``Bearer``/``bearer``/``BEARER`` are all the same scheme (RFC 7235)."""
+    scheme, _, credentials = header_value.strip().partition(" ")
+    if scheme.lower() != "bearer" or not credentials:
+        return False
+    return hmac.compare_digest(credentials.strip().encode(), token.encode())
 
 
 def build_http_app(

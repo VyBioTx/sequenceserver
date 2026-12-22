@@ -523,3 +523,63 @@ def test_not_found_job_hints_at_the_sub_path():
     state = run(scenario())
     assert state["state"] == "not_found"
     assert "SEQ_SERVER_URL" in state["state_detail"]
+
+
+def test_public_url_is_used_for_links_only():
+    """compose: call the container name, hand out a URL the client can open."""
+    recorder = Recorder(
+        {
+            ("GET", "/sequenceserver/"): home,
+            ("POST", "/sequenceserver/"): accepted,
+            ("GET", f"/sequenceserver/{JOB_ID}.json"): httpx.Response(200, json=REPORT),
+        }
+    )
+    public = "http://192.168.16.36:4567/sequenceserver"
+
+    async def scenario():
+        client = SequenceServerClient(
+            BASE,
+            public_url=public,
+            transport=httpx.MockTransport(recorder),
+        )
+        async with client:
+            job_id = await client.submit(">q1\nACGT\n", "blastn", ["db1"])
+            return job_id, await client.result(job_id)
+
+    job_id, result = run(scenario())
+    assert job_id == JOB_ID
+    # every request still went to the call URL
+    assert {request.url.host for request in recorder.requests} == {"ss.test"}
+    # ...but the links point at the public one
+    assert result["web_url"] == f"{public}/{JOB_ID}"
+    assert result["downloads"]["xml"] == f"{public}/download/{JOB_ID}.xml"
+    assert result["downloads"]["std_tsv"] == f"{public}/download/{JOB_ID}.std_tsv"
+
+
+def test_public_url_falls_back_to_the_call_url(monkeypatch):
+    monkeypatch.delenv("SEQ_SERVER_PUBLIC_URL", raising=False)
+    recorder = Recorder(
+        {("GET", f"/sequenceserver/{JOB_ID}.json"): httpx.Response(200, json=REPORT)}
+    )
+
+    async def scenario():
+        async with client_for(recorder) as client:
+            return await client.result(JOB_ID)
+
+    result = run(scenario())
+    assert result["web_url"] == f"{BASE}{JOB_ID}"
+    assert result["downloads"]["xml"] == f"{BASE}download/{JOB_ID}.xml"
+
+
+def test_public_url_from_the_environment(monkeypatch):
+    monkeypatch.setenv("SEQ_SERVER_PUBLIC_URL", "https://blast.example.org/sequenceserver")
+    recorder = Recorder(
+        {("GET", f"/sequenceserver/{JOB_ID}.json"): httpx.Response(200, json=REPORT)}
+    )
+
+    async def scenario():
+        async with client_for(recorder) as client:
+            return await client.result(JOB_ID)
+
+    result = run(scenario())
+    assert result["web_url"] == f"https://blast.example.org/sequenceserver/{JOB_ID}"

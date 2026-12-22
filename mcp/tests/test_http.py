@@ -134,6 +134,50 @@ def test_http_with_token_carries_a_full_session(http_server):
     assert result["state"] == "completed"
 
 
+def test_http_bearer_scheme_is_case_insensitive(http_server):
+    install_mock_sequencer()
+    with http_server(token=TOKEN) as port:
+        url = f"http://127.0.0.1:{port}/mcp"
+        payload = {"jsonrpc": "2.0", "id": 1, "method": "tools/list"}
+        base_headers = {"Accept": "application/json, text/event-stream"}
+
+        for scheme in ("bearer", "BEARER", "BeArEr"):
+            response = httpx.post(
+                url,
+                json=payload,
+                headers={**base_headers, "Authorization": f"{scheme} {TOKEN}"},
+                timeout=10,
+            )
+            assert response.status_code != 401, scheme
+
+        # A different credential is still rejected.
+        wrong = httpx.post(
+            url,
+            json=payload,
+            headers={**base_headers, "Authorization": "bearer not-the-token"},
+            timeout=10,
+        )
+        assert wrong.status_code == 401
+
+
+def test_bearer_middleware_passes_the_real_client_through(http_server):
+    """Lowercase scheme works for a full MCP session, not just one request."""
+    install_mock_sequencer()
+    with http_server(token=TOKEN) as port:
+        async def call():
+            async with httpx.AsyncClient(
+                headers={"Authorization": f"bearer {TOKEN}"}, timeout=30
+            ) as http_client:
+                async with streamable_http_client(
+                    f"http://127.0.0.1:{port}/mcp", http_client=http_client
+                ) as (read, write, _session_id):
+                    async with ClientSession(read, write) as session:
+                        await session.initialize()
+                        return [tool.name for tool in (await session.list_tools()).tools]
+
+        assert len(run(call())) == 3
+
+
 def test_healthcheck_accepts_any_http_answer(monkeypatch, http_server):
     install_mock_sequencer()
     with http_server(token=TOKEN) as port:
